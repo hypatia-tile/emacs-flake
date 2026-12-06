@@ -1,16 +1,22 @@
-# Weekly flake.lock bump, built and cached before anyone is asked to merge it.
+# Weekly flake.lock bump, the first link of the lock chain (dotfiles-mac
+# ADR 0040, hypatia-tile/dotfiles-mac#367): emacs-flake, then nix-packages,
+# then dotfiles-mac.
 #
-# A pull request opened with GITHUB_TOKEN gets its `pull_request` run of
-# build.yml only once someone approves it on the run page: until then the run
-# sits at `action_required` with no jobs, and a merge without approval closes
-# it as failed (issue #8). So nothing can rely on build.yml to check or cache
-# a bump before the merge. This workflow therefore does the checking and the
-# building itself, and opens the PR only when both have succeeded. A failure
-# is a red scheduled run instead of a PR -- which is the signal issue #2 asks
+# This workflow checks and builds the bump before it opens the PR, so a
+# failure is a red scheduled run instead of a PR -- the signal issue #2 asks
 # for: the day frame-transparency stops applying is the day this goes red.
+# ci-retry.yml reports that red run on the lock-chain status issue.
 #
-# Friday, so a merged bump is in place before dotfiles-mac's own weekly lock
-# update on Saturday picks it up. Merging stays manual.
+# The PR is opened with a token of the GitHub App, not GITHUB_TOKEN, so
+# build.yml runs on it without anyone approving the run (issue #8), and the
+# ruleset's required `build` check can pass. It is set to auto-merge by
+# squash, as this repository's lock PRs have always been merged, and merges
+# itself once `build` passes. A failing `build` holds it for the owner.
+#
+# The merge's push to main starts nix-packages' update
+# (start-nix-packages-update.yml). A week with nothing new here starts it
+# directly instead, so nix-packages still gets its weekly run without a
+# schedule of its own.
 name: update
 
 on:
@@ -18,9 +24,10 @@ on:
     - cron: '0 21 * * 4' # Fridays 06:00 JST
   workflow_dispatch:
 
+# The App's token pushes the branch, opens the PR and enables auto-merge;
+# GITHUB_TOKEN only reads the checkout.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: update
@@ -67,19 +74,61 @@ jobs:
           {
             echo "Emacs: ${{ steps.lock.outputs.versions }}"
             echo
-            echo "Checked and built in [the update run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) before this PR was opened: frame-transparency applies without fuzz, and \`.#default\` is in hypatia-emacs.cachix.org. build.yml's run on this PR waits for approval, because a PR opened by GITHUB_TOKEN needs one: approve it on the run page before merging, or the merge closes it as failed. It is a cache hit, so it costs a couple of minutes, and it runs again on the merge."
+            echo "Checked and built in [the update run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) before this PR was opened: frame-transparency applies without fuzz, and \`.#default\` is in hypatia-emacs.cachix.org. This PR merges itself by squash once build.yml's run on it passes; that run is a cache hit. Its merge starts nix-packages' lock update."
             echo
             echo '```'
             cat "$RUNNER_TEMP/update.log"
             echo '```'
           } >"$RUNNER_TEMP/body.md"
 
+      - name: Mint a token for this repository
+        id: app
+        if: steps.lock.outputs.changed == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.LOCK_APP_ID }}
+          private-key: ${{ secrets.LOCK_APP_PRIVATE_KEY }}
+          owner: hypatia-tile
+          repositories: emacs-flake
+
       - uses: peter-evans/create-pull-request@v8.1.1
+        id: pr
         if: steps.lock.outputs.changed == 'true'
         with:
+          token: ${{ steps.app.outputs.token }}
           branch: update-flake-lock
           commit-message: 'chore(deps): update flake.lock'
           title: 'chore(deps): update flake.lock'
           body-path: ${{ runner.temp }}/body.md
           add-paths: flake.lock
           delete-branch: true
+
+      - name: Set the PR to auto-merge by squash
+        # A PR still open from an earlier week is updated in place; enabling
+        # auto-merge again is harmless.
+        if: >-
+          steps.pr.outputs.pull-request-number != '' &&
+          (steps.pr.outputs.pull-request-operation == 'created' ||
+           steps.pr.outputs.pull-request-operation == 'updated')
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: gh pr merge "$PR" --auto --squash -R "$GITHUB_REPOSITORY"
+
+      - name: Mint a token for nix-packages
+        id: next
+        if: steps.lock.outputs.changed == 'false'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.LOCK_APP_ID }}
+          private-key: ${{ secrets.LOCK_APP_PRIVATE_KEY }}
+          owner: hypatia-tile
+          repositories: nix-packages
+
+      - name: Run nix-packages' "Update flake.lock" anyway
+        # Nothing new here means no merge to start it, but nixpkgs and
+        # nix-packages' other inputs may still have moved.
+        if: steps.lock.outputs.changed == 'false'
+        env:
+          GH_TOKEN: ${{ steps.next.outputs.token }}
+        run: gh workflow run update-flake-lock.yml -R hypatia-tile/nix-packages --ref main

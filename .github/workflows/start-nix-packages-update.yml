@@ -1,0 +1,38 @@
+# The next link of the lock chain: when a new flake.lock lands on main, start
+# nix-packages' lock update, which moves its emacs-flake input to it
+# (dotfiles-mac ADR 0040, hypatia-tile/dotfiles-mac#367).
+#
+# Any push that changes flake.lock does, not only the weekly lock PR's merge:
+# a lock changed by hand should reach nix-packages as well. This
+# repository's GITHUB_TOKEN cannot start a workflow in nix-packages, so the
+# GitHub App's token does.
+#
+# A week in which update.yml finds nothing new pushes nothing here, so
+# update.yml starts nix-packages' update itself.
+
+name: Start nix-packages' lock update
+
+on:
+  push:
+    branches: [main]
+    paths: [flake.lock]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint a token for nix-packages
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.LOCK_APP_ID }}
+          private-key: ${{ secrets.LOCK_APP_PRIVATE_KEY }}
+          owner: hypatia-tile
+          repositories: nix-packages
+
+      - name: Run nix-packages' "Update flake.lock"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh workflow run update-flake-lock.yml -R hypatia-tile/nix-packages --ref main
